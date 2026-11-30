@@ -41,13 +41,37 @@ def angle_diff_deg(a, b):
     return (np.asarray(a, dtype=float) - np.asarray(b, dtype=float) + 180.0) % 360.0 - 180.0
 
 
+OVERPASS_ENDPOINTS = (                    # tried in order; the main server is often overloaded
+    "https://overpass-api.de/api",
+    "https://overpass.kumi.systems/api",
+    "https://overpass.private.coffee/api",
+)
+OVERPASS_TIMEOUT_S = 180                  # osmnx's default; a Dubai-area query can take ~2 minutes
+
+
+def _overpass(call):
+    """Run an osmnx download, falling back to the next public Overpass endpoint on any failure."""
+    import osmnx as ox
+
+    errors = []
+    ox.settings.requests_timeout = OVERPASS_TIMEOUT_S
+    for url in OVERPASS_ENDPOINTS:
+        ox.settings.overpass_url = url
+        try:
+            return call()
+        except Exception as exc:  # network errors, HTTP 429/504 from an overloaded server
+            errors.append(f"{url}: {type(exc).__name__}")
+            print(f"Overpass endpoint failed, trying the next one: {errors[-1]}")
+    raise RuntimeError("all Overpass endpoints failed: " + "; ".join(errors))
+
+
 def download_road_graph(area: dict):
     """Step 2.2: download the drive network for an area bbox, add speeds/travel times/bearings,
     project to UTM 40N. Network I/O only; the caller saves it to data/cache/."""
     import osmnx as ox
 
-    G = ox.graph_from_bbox(bbox=(area["west"], area["south"], area["east"], area["north"]),
-                           network_type="drive")
+    G = _overpass(lambda: ox.graph_from_bbox(bbox=(area["west"], area["south"], area["east"], area["north"]),
+                                             network_type="drive"))
     G = ox.add_edge_speeds(G)
     G = ox.add_edge_travel_times(G)
     G = ox.add_edge_bearings(G)
@@ -65,8 +89,8 @@ def download_coastline(bbox: dict):
     """OSM natural=coastline ways inside a bbox, as shapely LineStrings in UTM 40N (network I/O)."""
     import osmnx as ox
 
-    gdf = ox.features_from_bbox(bbox=(bbox["west"], bbox["south"], bbox["east"], bbox["north"]),
-                                tags={"natural": "coastline"})
+    gdf = _overpass(lambda: ox.features_from_bbox(bbox=(bbox["west"], bbox["south"], bbox["east"], bbox["north"]),
+                                                  tags={"natural": "coastline"}))
     gdf = gdf[gdf.geometry.geom_type.isin(["LineString", "MultiLineString"])].to_crs(UTM40N)
     return gdf.geometry.explode(index_parts=False).to_list()
 

@@ -55,7 +55,9 @@ def stage_graphs(args) -> None:
             print(f"{name}: downloaded {len(G.nodes)} nodes, {len(G.edges)} edges -> {path} "
                   f"({time.perf_counter() - t0:.1f}s)")
 
-        if "sea_bbox" in area:
+        if "sea_bbox" in area and Path(args.sea).exists() and not args.force:
+            print(f"{name}: sea polygon already in {args.sea} (committed; --force rebuilds it)")
+        elif "sea_bbox" in area:
             sb = area["sea_bbox"]
             x0, y0 = to_utm(sb["south"], sb["west"])
             x1, y1 = to_utm(sb["north"], sb["east"])

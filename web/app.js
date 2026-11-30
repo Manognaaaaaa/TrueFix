@@ -57,7 +57,17 @@ function markerIcon(mode) {
 async function loadTrips() {
   const trips = await (await fetch(`${API}/demo/trips`)).json();
   $("trip").innerHTML = trips.map((t) => `<option value="${t.trip_id}">${t.title}</option>`).join("");
-  if (trips.length) await loadTrip(trips[0].trip_id);
+  // Deep link for slides and screenshots: index.html?trip=<trip_id>&t=<seconds>
+  const q = new URLSearchParams(location.search);
+  const wanted = trips.find((t) => t.trip_id === q.get("trip"));
+  if (trips.length) await loadTrip((wanted || trips[0]).trip_id);
+  if (wanted) $("trip").value = wanted.trip_id;
+  const t = Number(q.get("t"));
+  if (q.has("t") && Number.isFinite(t) && state.rows.length) {
+    const i = state.rows.findIndex((r) => r.t >= t);
+    state.i = i < 0 ? state.rows.length - 1 : i;
+    render();
+  }
 }
 
 async function loadTrip(id) {

@@ -270,6 +270,9 @@ async def lifespan(_app: FastAPI):
     if MODEL_PATH.exists():
         STATE["bundle"] = joblib.load(MODEL_PATH)
     paths = sorted((ROOT / "data/cache").glob("*.graphml"))
+    if not paths:
+        LOG.warning("No road graphs in data/cache/: road features, the road-constrained fallback and the fleet "
+                    "simulation are disabled. Run: python scripts/build_dataset.py --stage graphs")
     STATE["graphs"] = {p.stem: load_road_graph(p) for p in paths}
     STATE["road_tree"] = build_road_index(load_road_edges(paths)) if paths else None
     STATE["road_net"] = build_road_net(STATE["graphs"].values()) if paths else None
