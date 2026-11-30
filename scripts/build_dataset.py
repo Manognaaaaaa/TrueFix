@@ -1,11 +1,10 @@
 """Build the TrueFix dataset in stages.
 
+  python scripts/build_dataset.py                    # all stages below, in order
+  python scripts/build_dataset.py --stage graphs     # Step 2.1-2.2: road graphs + sea.geojson (needs internet once)
+  python scripts/build_dataset.py --stage simulate   # Step 2.3: clean synthetic trips (Step 2.5 schema)
   python scripts/build_dataset.py --stage inject     # Step 3: split by trip + inject attacks
   python scripts/build_dataset.py --stage features   # Step 4: per-second feature tables
-
-Input of the inject stage is the clean synthetic trips from Step 2
-(data/processed/trips_clean.parquet, Step 2.5 schema). That file is produced by
-the Step 2 simulate stage, which is not part of this script yet.
 """
 
 from __future__ import annotations
@@ -30,6 +29,70 @@ from truefix.inject import drift_share, inject_dataset, split_trips  # noqa: E40
 
 SCHEMA = ["trip_id", "t", "lat", "lon", "gps_speed", "gps_bearing", "accuracy", "acc_fwd",
           "acc_energy", "gyro_z", "compass", "true_lat", "true_lon", "label"]
+
+
+def stage_graphs(args) -> None:
+    """Step 2.1 + 2.2: download and cache each area's road graph; build sea.geojson for Marina."""
+    import geopandas as gpd
+    import osmnx as ox
+    from shapely.geometry import box
+
+    from truefix.geo import UTM40N, WGS84, download_coastline, download_road_graph, sea_polygon_from_coastline, to_utm
+
+    areas = json.loads(Path(args.areas).read_text())
+    cache = Path(args.cache_dir)
+    cache.mkdir(parents=True, exist_ok=True)
+    ox.settings.cache_folder = str(cache / "osmnx")   # keep osmnx's HTTP cache inside gitignored data/cache
+    for name, area in areas.items():
+        path = cache / f"{name}.graphml"
+        if path.exists() and not args.force:
+            G = ox.load_graphml(path)
+            print(f"{name}: cached {path} ({len(G.nodes)} nodes, {len(G.edges)} edges)")
+        else:
+            t0 = time.perf_counter()
+            G = download_road_graph(area)
+            ox.save_graphml(G, path)
+            print(f"{name}: downloaded {len(G.nodes)} nodes, {len(G.edges)} edges -> {path} "
+                  f"({time.perf_counter() - t0:.1f}s)")
+
+        if "sea_bbox" in area:
+            sb = area["sea_bbox"]
+            x0, y0 = to_utm(sb["south"], sb["west"])
+            x1, y1 = to_utm(sb["north"], sb["east"])
+            bbox_utm = box(float(x0), float(y0), float(x1), float(y1))
+            edges = ox.graph_to_gdfs(G, nodes=False, fill_edge_geometry=True)
+            sea = sea_polygon_from_coastline(download_coastline(sb), bbox_utm, edges.geometry.to_list())
+            if sea is None:
+                print(f"{name}: WARNING could not build a sea polygon from OSM coastline")
+                continue
+            nodes = ox.graph_to_gdfs(G, edges=False)
+            inside = int(nodes.within(sea).sum())
+            out = gpd.GeoDataFrame({"name": [f"{name}_sea"]}, geometry=[sea.simplify(20)], crs=UTM40N).to_crs(WGS84)
+            out.to_file(args.sea, driver="GeoJSON")
+            print(f"{name}: sea polygon {sea.area / 1e6:.1f} km^2, road nodes inside: {inside} -> {args.sea}")
+
+
+def stage_simulate(args) -> None:
+    """Step 2.3: synthetic clean trips on each cached road graph -> trips_clean.parquet."""
+    from truefix.geo import load_road_graph
+    from truefix.simulate import simulate_trips
+
+    areas = json.loads(Path(args.areas).read_text())
+    rng = np.random.default_rng(RANDOM_SEED)
+    parts = []
+    for name in areas:
+        t0 = time.perf_counter()
+        G = load_road_graph(Path(args.cache_dir) / f"{name}.graphml")
+        df = simulate_trips(G, args.trips_per_area, rng, prefix=name)
+        parts.append(df)
+        dur = df.groupby("trip_id")["t"].max() + 1
+        print(f"{name}: {df['trip_id'].nunique()} trips, {len(df)} rows, trip length "
+              f"{dur.min() / 60:.1f}-{dur.max() / 60:.1f} min ({time.perf_counter() - t0:.1f}s)")
+    trips = pd.concat(parts, ignore_index=True)[SCHEMA]
+    out = Path(args.clean_trips)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    trips.to_parquet(out, index=False)
+    print(f"total: {trips['trip_id'].nunique()} trips, {len(trips)} rows -> {out}")
 
 
 def stage_inject(args) -> None:
@@ -94,7 +157,10 @@ def stage_features(args) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--stage", required=True, choices=["inject", "features"])
+    p.add_argument("--stage", default="all", choices=["all", "graphs", "simulate", "inject", "features"])
+    p.add_argument("--areas", default=str(ROOT / "data/areas/areas.json"))
+    p.add_argument("--trips-per-area", type=int, default=400)
+    p.add_argument("--force", action="store_true", help="re-download cached graphs")
     p.add_argument("--clean-trips", default=str(ROOT / "data/processed/trips_clean.parquet"))
     p.add_argument("--processed-dir", default=str(ROOT / "data/processed"))
     p.add_argument("--cache-dir", default=str(ROOT / "data/cache"))
@@ -104,7 +170,10 @@ def main() -> None:
 
     random.seed(RANDOM_SEED)
     np.random.seed(RANDOM_SEED)
-    {"inject": stage_inject, "features": stage_features}[args.stage](args)
+    stages = {"graphs": stage_graphs, "simulate": stage_simulate, "inject": stage_inject, "features": stage_features}
+    for name in (stages if args.stage == "all" else [args.stage]):
+        print(f"--- stage: {name}")
+        stages[name](args)
 
 
 if __name__ == "__main__":

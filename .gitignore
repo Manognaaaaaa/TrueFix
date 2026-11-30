@@ -7,3 +7,4 @@ data/cache/*
 !data/cache/.gitkeep
 *.graphml
 .ipynb_checkpoints/
+data/processed/*.parquet

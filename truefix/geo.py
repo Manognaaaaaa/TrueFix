@@ -41,6 +41,76 @@ def angle_diff_deg(a, b):
     return (np.asarray(a, dtype=float) - np.asarray(b, dtype=float) + 180.0) % 360.0 - 180.0
 
 
+def download_road_graph(area: dict):
+    """Step 2.2: download the drive network for an area bbox, add speeds/travel times/bearings,
+    project to UTM 40N. Network I/O only; the caller saves it to data/cache/."""
+    import osmnx as ox
+
+    G = ox.graph_from_bbox(bbox=(area["west"], area["south"], area["east"], area["north"]),
+                           network_type="drive")
+    G = ox.add_edge_speeds(G)
+    G = ox.add_edge_travel_times(G)
+    G = ox.add_edge_bearings(G)
+    return ox.project_graph(G, to_crs=UTM40N)
+
+
+def load_road_graph(graphml_path):
+    """Load one cached, projected graph (UTM 40N) from data/cache/."""
+    import osmnx as ox
+
+    return ox.load_graphml(graphml_path)
+
+
+def download_coastline(bbox: dict):
+    """OSM natural=coastline ways inside a bbox, as shapely LineStrings in UTM 40N (network I/O)."""
+    import osmnx as ox
+
+    gdf = ox.features_from_bbox(bbox=(bbox["west"], bbox["south"], bbox["east"], bbox["north"]),
+                                tags={"natural": "coastline"})
+    gdf = gdf[gdf.geometry.geom_type.isin(["LineString", "MultiLineString"])].to_crs(UTM40N)
+    return gdf.geometry.explode(index_parts=False).to_list()
+
+
+def sea_polygon_from_coastline(coast_lines, bbox_utm, road_lines, road_buffer_m=50.0):
+    """Pure: the open-sea polygon (UTM) inside bbox_utm, built from OSM coastline lines.
+
+    OSM coastline convention: land on the left of the way's direction, water on the right.
+    The bbox is cut into faces by the coastline; a face is sea if more coastline
+    'right side' probe points fall in it than 'left side' ones. Water within
+    road_buffer_m of any road (bridges, marina promenades) is removed so clean GPS
+    noise near the shore never counts as "in the sea"; the largest piece is kept.
+    """
+    import shapely
+    from shapely.ops import polygonize, unary_union
+
+    clipped = [g for g in (shapely.intersection(line, bbox_utm) for line in coast_lines) if not g.is_empty]
+    faces = list(polygonize(unary_union(clipped + [bbox_utm.boundary])))
+    right, left = [], []
+    for line in clipped:
+        for part in getattr(line, "geoms", [line]):
+            c = np.asarray(part.coords)
+            if len(c) < 2:
+                continue
+            mid = (c[1:] + c[:-1]) / 2
+            d = c[1:] - c[:-1]
+            n = np.hypot(d[:, 0], d[:, 1])
+            ok = n > 0
+            normal = np.column_stack([d[ok, 1], -d[ok, 0]]) / n[ok, None]   # right-hand normal
+            right.append(mid[ok] + 2.0 * normal)
+            left.append(mid[ok] - 2.0 * normal)
+    right, left = np.vstack(right), np.vstack(left)
+    sea_faces = [f for f in faces
+                 if shapely.contains_xy(f, right[:, 0], right[:, 1]).sum()
+                 > shapely.contains_xy(f, left[:, 0], left[:, 1]).sum()]
+    if not sea_faces:
+        return None
+    sea = unary_union(sea_faces)
+    if road_lines:
+        sea = sea.difference(unary_union(road_lines).buffer(road_buffer_m))
+    parts = list(getattr(sea, "geoms", [sea]))
+    return max(parts, key=lambda p: p.area) if parts else None
+
+
 def load_road_edges(graphml_paths):
     """Load cached osmnx graphs and return all edge geometries as shapely LineStrings in UTM 40N.
 
