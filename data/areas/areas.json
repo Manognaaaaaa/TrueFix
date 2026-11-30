@@ -1,0 +1,17 @@
+{
+  "marina": {
+    "name": "Dubai Marina + JBR",
+    "north": 25.0960,
+    "south": 25.0640,
+    "east": 55.1580,
+    "west": 55.1220,
+    "sea_bbox": {"north": 25.1250, "south": 25.0500, "east": 55.1600, "west": 55.0700}
+  },
+  "downtown": {
+    "name": "Downtown + Business Bay",
+    "north": 25.2020,
+    "south": 25.1780,
+    "east": 55.2900,
+    "west": 55.2580
+  }
+}

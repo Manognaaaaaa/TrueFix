@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>TrueFix live</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    :root { --bg: #0f1419; --panel: #1a2129; --line: #2c3742; --text: #eef2f5; --muted: #9aa7b3;
+      --red: #e5484d; --green: #2fb36a; --amber: #f5a524; --grey: #8b96a0; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+      font: 18px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    body { display: grid; grid-template-rows: auto 1fr auto; height: 100dvh; }
+    header { display: flex; align-items: center; gap: 10px; padding: 10px 16px; background: var(--panel);
+      border-bottom: 1px solid var(--line); }
+    .logo { font-size: 24px; font-weight: 800; }
+    .logo span { color: var(--green); }
+    #conn { margin-left: auto; font-size: 15px; color: var(--muted); }
+    #mapWrap { position: relative; min-height: 0; }
+    #map { position: absolute; inset: 0; }
+    #banner { position: absolute; z-index: 1000; left: 12px; right: 12px; top: 12px; padding: 12px 14px;
+      border-radius: 10px; font-size: 20px; font-weight: 700; display: none; box-shadow: 0 6px 24px rgba(0,0,0,.45); }
+    #banner.alert { display: block; background: var(--red); color: #fff; }
+    #banner.ok { display: block; background: var(--green); color: #fff; }
+    #banner small { display: block; font-size: 16px; font-weight: 500; margin-top: 4px; }
+    #start { position: absolute; z-index: 1001; inset: 0; display: flex; flex-direction: column; align-items: center;
+      justify-content: center; gap: 18px; padding: 24px; background: rgba(15,20,25,.92); text-align: center; }
+    #start button { font: inherit; font-size: 28px; font-weight: 800; padding: 22px 56px; border-radius: 16px;
+      border: 0; background: var(--green); color: #fff; cursor: pointer; }
+    #start p { max-width: 520px; color: var(--muted); margin: 0; }
+    footer { background: var(--panel); border-top: 1px solid var(--line); padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); }
+    .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }
+    .stat { background: #24303b; border-radius: 10px; padding: 6px 10px; }
+    .stat .k { font-size: 13px; color: var(--muted); }
+    .stat .v { font-size: 22px; font-weight: 800; font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 6px; }
+    #simulate { width: 100%; font: inherit; font-size: 20px; font-weight: 700; padding: 14px; border-radius: 12px;
+      border: 2px solid var(--red); background: transparent; color: var(--text); cursor: pointer; }
+    #simulate:disabled { opacity: .5; }
+    .note { font-size: 13px; color: var(--muted); margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="logo">True<span>Fix</span> live</div>
+    <div id="conn">not started</div>
+  </header>
+
+  <div id="mapWrap">
+    <div id="map"></div>
+    <div id="banner" role="status" aria-live="assertive"></div>
+    <div id="start">
+      <button id="startBtn">Start</button>
+      <p>TrueFix reads this phone's GPS and motion sensors once per second and checks them for jamming or spoofing.
+        Allow location and motion access when asked.</p>
+    </div>
+  </div>
+
+  <footer>
+    <div class="stats">
+      <div class="stat"><div class="k">Mode</div><div class="v" id="sMode">–</div></div>
+      <div class="stat"><div class="k">p_attack</div><div class="v" id="sP">–</div></div>
+      <div class="stat"><div class="k">Seconds in attack</div><div class="v" id="sSec">0</div></div>
+    </div>
+    <button id="simulate" disabled>Simulate attack</button>
+    <div class="note" id="note">"Simulate attack" moves the next 30 GPS positions 30 km north in this browser before they are sent.
+      Only the data is edited; no radio signal is touched.</div>
+  </footer>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+  // TrueFix live phone mode (spec Step 9.3). Plain JS, no build step.
+  const MODE = { gps: ["#2fb36a", "GPS trusted"], road_dr: ["#f5a524", "Sensors + road map"], sensor_only: ["#8b96a0", "Sensors only"] };
+  const TYPE_TITLE = { jam: "Jamming detected", spoof_jump: "Spoofing detected",
+    spoof_drift: "Spoofing detected (slow drift)", freeze: "Frozen GPS detected" };
+  const FIX_MAX_AGE_MS = 2000;            // a fix older than this counts as "no fix" for the second
+  const SIM_ROWS = 30, SIM_OFFSET_M = 30000, M_PER_DEG_LAT = 111320;
+  const $ = (id) => document.getElementById(id);
+
+  // ---------------------------------------------------------------- map
+  const map = L.map("map", { zoomControl: false }).setView([25.2, 55.27], 12);
+  map.attributionControl.setPrefix(false);
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    { maxZoom: 19, attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' }).addTo(map);
+  const rawDot = L.circleMarker([0, 0], { radius: 6, color: "#fff", weight: 2, fillColor: "#e5484d", fillOpacity: 1 });
+  const circle = L.circle([0, 0], { radius: 10, weight: 2, fillOpacity: 0.15 });
+  const marker = L.marker([0, 0], { keyboard: false });
+  let centred = false;
+
+  function icon(mode) {
+    const c = (MODE[mode] || MODE.gps)[0];
+    const shape = mode === "gps" ? `<circle cx="16" cy="16" r="11" fill="${c}" stroke="#fff" stroke-width="3"/>`
+      : `<polygon points="16,3 29,27 3,27" fill="${c}" stroke="#fff" stroke-width="3" stroke-linejoin="round"/>`;
+    return L.divIcon({ className: "", iconSize: [32, 32], iconAnchor: [16, 16], html: `<svg width="32" height="32">${shape}</svg>` });
+  }
+  function badge(mode) {
+    const [c, label] = MODE[mode] || MODE.gps;
+    const shape = mode === "gps" ? `<circle cx="9" cy="9" r="7" fill="${c}"/>` : `<polygon points="9,1 17,16 1,16" fill="${c}"/>`;
+    return `<svg width="18" height="18">${shape}</svg>${label}`;
+  }
+
+  // ---------------------------------------------------------------- anonymous device id (Step 7.3)
+  async function deviceHash() {
+    const day = new Date().toISOString().slice(0, 10);
+    let id = null;
+    try {
+      const saved = JSON.parse(localStorage.getItem("truefix_id") || "null");
+      if (saved && saved.day === day) id = saved.id;
+    } catch (e) { /* storage blocked: use a fresh id */ }
+    if (!id) {
+      id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+      try { localStorage.setItem("truefix_id", JSON.stringify({ day, id })); } catch (e) { /* ignore */ }
+    }
+    if (!crypto.subtle) return null;     // server makes one instead
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id + day));
+    return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  // ---------------------------------------------------------------- sensors -> one row per second
+  let fix = null;                                   // latest geolocation fix
+  let acc = { fwd: [], mag: [], yaw: [], hs: [], hc: [] };
+  let t = 0, simLeft = 0, ws = null, hash = null, okUntil = -1, entryReason = null;
+
+  function onPosition(p) {
+    const c = p.coords;
+    fix = { time: Date.now(), lat: c.latitude, lon: c.longitude, accuracy: c.accuracy,
+      speed: Number.isFinite(c.speed) ? c.speed : null, bearing: Number.isFinite(c.heading) ? c.heading : null };
+  }
+  function onMotion(e) {
+    const g = e.accelerationIncludingGravity, a = e.acceleration, r = e.rotationRate;
+    if (g && g.x != null) acc.mag.push(Math.hypot(g.x, g.y, g.z));            // std -> acc_energy
+    if (a && a.y != null) acc.fwd.push(a.y);                                  // phone top = forward (assumption)
+    if (r && r.alpha != null) acc.yaw.push(-r.alpha * Math.PI / 180);         // deg/s CCW -> rad/s clockwise
+  }
+  function onOrientation(e) {
+    let h = null;
+    if (typeof e.webkitCompassHeading === "number") h = e.webkitCompassHeading;         // iOS
+    else if (e.absolute && e.alpha != null) h = (360 - e.alpha) % 360;                  // Android
+    if (h == null) return;
+    acc.hs.push(Math.sin(h * Math.PI / 180));
+    acc.hc.push(Math.cos(h * Math.PI / 180));
+  }
+
+  const mean = (a) => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : null);
+  const std = (a) => { if (a.length < 2) return 0; const m = mean(a); return Math.sqrt(mean(a.map((v) => (v - m) ** 2))); };
+
+  function buildRow() {
+    const f = fix && Date.now() - fix.time <= FIX_MAX_AGE_MS ? { ...fix } : null;
+    if (f && simLeft > 0) {                           // Simulate attack: edit the data only
+      f.lat += SIM_OFFSET_M / M_PER_DEG_LAT;
+      simLeft -= 1;
+    }
+    const hs = mean(acc.hs), hc = mean(acc.hc);
+    const row = {
+      t: t++,
+      lat: f ? f.lat : null, lon: f ? f.lon : null,
+      gps_speed: f ? f.speed : null, gps_bearing: f ? f.bearing : null, accuracy: f ? f.accuracy : null,
+      acc_fwd: mean(acc.fwd) ?? 0, acc_energy: std(acc.mag), gyro_z: mean(acc.yaw) ?? 0,
+      compass: hs == null ? null : ((Math.atan2(hs, hc) * 180 / Math.PI) + 360) % 360,
+    };
+    acc = { fwd: [], mag: [], yaw: [], hs: [], hc: [] };
+    return { row, raw: f };
+  }
+
+  function tick() {
+    const { row, raw } = buildRow();
+    if (raw) rawDot.setLatLng([raw.lat, raw.lon]).addTo(map);
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(row));
+    updateSimButton();
+  }
+
+  // ---------------------------------------------------------------- WebSocket
+  function connect() {
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const q = hash ? `?device_hash=${hash}` : "";
+    ws = new WebSocket(`${proto}://${location.host}/ws/live${q}`);
+    ws.onopen = () => { $("conn").textContent = "connected"; };
+    ws.onclose = () => { $("conn").textContent = "reconnecting…"; setTimeout(connect, 2000); };
+    ws.onmessage = (m) => {
+      const r = JSON.parse(m.data);
+      if (r.error) { $("conn").textContent = `error: ${r.error}`; return; }
+      render(r);
+    };
+  }
+
+  function render(r) {
+    $("sMode").innerHTML = badge(r.mode);
+    $("sP").textContent = r.p_attack == null ? "–" : r.p_attack.toFixed(2);
+    $("sSec").textContent = r.seconds_in_attack;
+    if (r.est_lat != null) {
+      const ll = [r.est_lat, r.est_lon], c = (MODE[r.mode] || MODE.gps)[0];
+      marker.setLatLng(ll).setIcon(icon(r.mode)).addTo(map);
+      circle.setLatLng(ll).setRadius(r.conf_radius_m || 10).setStyle({ color: c, fillColor: c }).addTo(map);
+      if (!centred) { map.setView(ll, 17); centred = true; }
+      else if (!map.getBounds().pad(-0.2).contains(ll)) map.panTo(ll);
+    }
+    const b = $("banner");
+    if (r.in_attack_mode) {
+      if (b.className !== "alert" || !entryReason) entryReason = r.reason;   // keep the reason that started the alert
+      b.className = "alert";
+      const using = r.mode === "road_dr" ? "Using motion sensors + road map." : "Using motion sensors.";
+      b.innerHTML = `⚠ ${TYPE_TITLE[r.attack_type] || "GPS attack detected"}${entryReason ? ": " + entryReason : ""}.` +
+        `<small>${using}${r.reported ? " Reported anonymously." : ""}</small>`;
+      okUntil = -1;
+    } else if (b.className === "alert") {
+      okUntil = r.t + 5;
+      entryReason = null;
+    }
+    if (!r.in_attack_mode) {
+      if (r.t <= okUntil) { b.className = "ok"; b.textContent = "✓ GPS trusted again"; }
+      else { b.className = ""; b.textContent = ""; }
+    }
+  }
+
+  function updateSimButton() {
+    const btn = $("simulate");
+    btn.disabled = simLeft > 0;
+    btn.textContent = simLeft > 0 ? `Simulated attack: ${simLeft} rows left` : "Simulate attack";
+  }
+
+  // ---------------------------------------------------------------- start (permissions inside the tap)
+  $("startBtn").addEventListener("click", async () => {
+    try {   // iOS 13+: must be requested from a user gesture
+      if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function") {
+        await DeviceMotionEvent.requestPermission();
+      }
+      if (typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function") {
+        await DeviceOrientationEvent.requestPermission();
+      }
+    } catch (e) {
+      $("conn").textContent = "motion permission denied";
+    }
+    if (!navigator.geolocation) { $("conn").textContent = "no geolocation in this browser"; return; }
+    navigator.geolocation.watchPosition(onPosition, (err) => { $("conn").textContent = `location: ${err.message}`; },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 });
+    window.addEventListener("devicemotion", onMotion);
+    window.addEventListener("deviceorientationabsolute", onOrientation);
+    window.addEventListener("deviceorientation", onOrientation);
+    $("start").style.display = "none";
+    $("simulate").disabled = false;
+    hash = await deviceHash();
+    connect();
+    setInterval(tick, 1000);
+  });
+
+  $("simulate").addEventListener("click", () => { simLeft = SIM_ROWS; updateSimButton(); });
+
+  if (!window.isSecureContext) {
+    $("note").textContent = "Open this page over HTTPS (for example the ngrok URL): phones only allow location and motion sensors on secure pages.";
+  }
+  </script>
+</body>
+</html>

@@ -1,0 +1,32 @@
+[
+  {
+    "trip_id": "marina_352",
+    "title": "Marina, spoof jump into sea",
+    "attack_types": [
+      "spoof_jump"
+    ],
+    "duration_s": 857
+  },
+  {
+    "trip_id": "downtown_286",
+    "title": "Downtown, slow drift",
+    "attack_types": [
+      "spoof_drift"
+    ],
+    "duration_s": 764
+  },
+  {
+    "trip_id": "marina_199",
+    "title": "Marina, freeze",
+    "attack_types": [
+      "freeze"
+    ],
+    "duration_s": 448
+  },
+  {
+    "trip_id": "downtown_034",
+    "title": "Downtown, clean trip",
+    "attack_types": [],
+    "duration_s": 632
+  }
+]

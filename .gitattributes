@@ -1,0 +1,3 @@
+# Keep committed data files byte-identical on every OS (no line-ending conversion).
+*.graphml -text
+*.geojson -text

@@ -7,3 +7,8 @@ data/cache/*
 !data/cache/.gitkeep
 *.graphml
 .ipynb_checkpoints/
+data/processed/*.parquet
+# Team decision: commit the two Dubai road graphs (~1.9 MB) so a clean setup does not depend on the
+# public Overpass API (spec 13.4 risk). Everything else in data/cache/ stays ignored.
+!data/cache/marina.graphml
+!data/cache/downtown.graphml
