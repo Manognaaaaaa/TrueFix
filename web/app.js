@@ -320,6 +320,15 @@ $("runFleet").addEventListener("click", async () => {
   refreshHeat();
 });
 
+// ================================================================ QR code to the live phone page (Step 9.3)
+(function drawQr() {
+  const url = new URL("phone.html", location.href).href;   // same host as this page, e.g. the ngrok URL
+  $("qrLink").href = url;
+  $("qrLink").title = url;
+  if (typeof QRCode === "undefined") { $("qr").textContent = url; return; }   // CDN blocked: show the link
+  new QRCode($("qr"), { text: url, width: 192, height: 192, correctLevel: QRCode.CorrectLevel.M });
+})();
+
 loadTrips().catch((err) => {
   $("banner").className = "alert";
   $("banner").textContent = `Could not reach the TrueFix API: ${err.message}`;

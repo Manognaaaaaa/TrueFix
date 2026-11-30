@@ -3,7 +3,7 @@
   uvicorn api.main:app --port 8000      then open http://localhost:8000
 
 Endpoints: /health, /demo/trips, /demo/trips/{id}, POST /detect, POST /report, POST /ping,
-GET /heatmap, POST /demo/run_fleet, GET /demo/fleet. (/ws/live comes later.)
+GET /heatmap, POST /demo/run_fleet, GET /demo/fleet, WS /ws/live.
 
 At startup it loads models/detector.joblib, the cached road graphs (road index + directed
 road network for the road-constrained fallback) and the sea polygon once, and precomputes
@@ -13,9 +13,14 @@ Heatmap events live in memory only (24 h expiry). The web/ folder is served at /
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import math
+import re
+import secrets
 import threading
+from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,18 +29,21 @@ from typing import Literal
 import joblib
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
 
-from scripts.simulate_fleet import N_RIDERS, ZONES, run_fleet
-from truefix.detect import detect_trip
+from scripts.simulate_fleet import N_RIDERS, PING_EVERY_S, REPORT_EVERY_S, ZONES, run_fleet
+from truefix.detect import Detector, detect_trip, prepare_rows, score_rows
+from truefix.features import LONG_W
 from truefix.fallback import build_road_net
 from truefix.features import build_road_index
 from truefix.geo import load_road_edges, load_road_graph, load_sea_polygon, to_utm
 from truefix.heatmap import HeatmapStore, aggregate, make_event, make_ping, to_geojson
 
+LOG = logging.getLogger("truefix.api")
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_PATH = ROOT / "models/detector.joblib"
 DEMO_DIR = ROOT / "data/demo"
@@ -198,6 +206,65 @@ def _fleet_worker(n_riders: int) -> None:
         FLEET["running"] = False
 
 
+LIVE_BUFFER = LONG_W + 1   # current second + 30 before it: longest feature window and the 30 s DR horizon
+DEVICE_HASH_RE = re.compile(r"^[0-9a-f]{16,128}$")
+
+
+class LiveSession:
+    """Per-WebSocket state (Step 8.1): the last rows, a Detector (hysteresis, last trusted fix,
+    road-constrained fallback) and when this device last reported / pinged."""
+
+    def __init__(self, device_hash: str):
+        self.device_hash = device_hash
+        self.rows: deque = deque(maxlen=LIVE_BUFFER)
+        self.det = Detector(STATE["bundle"], STATE["road_net"])
+        self.last_report_t: float | None = None
+        self.last_ping_t: float | None = None
+
+    def step(self, row: dict) -> dict:
+        """One phone row in, one result out (same fields as /detect, plus `reported`)."""
+        if self.rows and row["t"] <= self.rows[-1]["t"]:
+            raise ValueError("t must increase by one row per second")
+        self.rows.append(row)
+        buf = pd.DataFrame(list(self.rows)).astype(float)
+        feats = prepare_rows(STATE["bundle"], buf, STATE["road_tree"], STATE["sea"])
+        last = feats.iloc[[-1]]
+        p, top, _ = score_rows(STATE["bundle"], last)
+        out = {"t": row["t"], "lat": row["lat"], "lon": row["lon"],
+               **self.det.step(last.iloc[0].to_dict(), float(p[0]), str(top[0]))}
+        out["reported"] = self._report(out)
+        self._ping(out)
+        return {k: _clean(v) for k, v in out.items()}
+
+    def _has_est(self, out) -> bool:
+        return out["est_lat"] is not None and math.isfinite(out["est_lat"]) and math.isfinite(out["est_lon"])
+
+    def _report(self, out: dict) -> bool:
+        """Step 7.1: an event when attack mode starts, then every 30 s, with the CORRECTED position."""
+        if not out["in_attack_mode"]:
+            self.last_report_t = None
+            return False
+        due = self.last_report_t is None or out["t"] - self.last_report_t >= REPORT_EVERY_S
+        if not (due and self._has_est(out)):
+            return False
+        STORE.add_event(make_event(self.device_hash, datetime.now(timezone.utc), out["est_lat"], out["est_lon"],
+                                   out["attack_type"], out["p_attack"]))
+        self.last_report_t = out["t"]
+        return True
+
+    def _ping(self, out: dict) -> None:
+        """Step 7.2: 'active here' every 5 minutes, at TrueFix's position (never the raw spoofed fix)."""
+        if (self.last_ping_t is None or out["t"] - self.last_ping_t >= PING_EVERY_S) and self._has_est(out):
+            STORE.add_ping(make_ping(self.device_hash, datetime.now(timezone.utc), out["est_lat"], out["est_lon"]))
+            self.last_ping_t = out["t"]
+
+
+def _server_device_hash() -> str:
+    """7.3 fallback when the phone sends none: SHA-256 of a random ID plus today's date."""
+    day = datetime.now(timezone.utc).date().isoformat()
+    return hashlib.sha256(secrets.token_bytes(16) + day.encode()).hexdigest()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     if MODEL_PATH.exists():
@@ -289,6 +356,34 @@ def demo_run_fleet(riders: int = Query(N_RIDERS, ge=1, le=1000)) -> FleetStatus:
 @app.get("/demo/fleet", response_model=FleetStatus)
 def demo_fleet() -> FleetStatus:
     return _fleet_status()
+
+
+@app.websocket("/ws/live")
+async def ws_live(ws: WebSocket, device_hash: str | None = None) -> None:
+    """Live phone mode: one Step 2.5 row per second in (no truth columns), one result per second out."""
+    await ws.accept()
+    if STATE["bundle"] is None:
+        await ws.send_json({"error": "model not loaded; run scripts/train.py"})
+        await ws.close()
+        return
+    dh = device_hash.lower() if device_hash and DEVICE_HASH_RE.match(device_hash.lower()) else _server_device_hash()
+    session = LiveSession(dh)
+    try:
+        while True:
+            try:
+                msg = json.loads(await ws.receive_text())
+                row = Row.model_validate(msg).model_dump()
+                out = await run_in_threadpool(session.step, row)
+            except (ValueError, ValidationError) as exc:     # bad JSON, schema or time order
+                await ws.send_json({"error": str(exc)[:300]})
+                continue
+            except Exception as exc:                        # never drop a live phone on one bad second
+                LOG.exception("live row failed")
+                await ws.send_json({"error": f"internal error: {type(exc).__name__}"})
+                continue
+            await ws.send_json(out)
+    except WebSocketDisconnect:
+        pass
 
 
 # Static pages last, so the API routes above take precedence.

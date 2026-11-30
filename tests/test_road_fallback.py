@@ -86,6 +86,10 @@ def test_snap_picks_direction_matching_heading(net):
     assert snap(net, X0 + 500.0, Y0, 0.0) is None                        # too far from any road
 
 
+def test_snap_without_position_returns_none(net):
+    assert snap(net, np.nan, np.nan, 0.0) is None          # live session before the first GPS fix
+
+
 def test_resnap_after_sensor_only_second(net):
     off = {"dr": {"x": X0 + 40.0, "y": Y0 + 95.0, "v": 5.0, "theta": np.radians(90.0), "bias": 0.0,
                   "dist": 0.0, "r": 5.0, "still": 0.0},

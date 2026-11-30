@@ -34,7 +34,10 @@ JAM_MISSING_RATE = 0.5
 JAM_ACCURACY_M = 100.0
 
 # Step 5.4 / 5.5
-TARGET_RECALL = 0.95
+TARGET_RECALL = 0.85             # team decision (spec 5.4 says 0.95): with realistic lane offsets the first
+                                 # metres of a drift look like a lane change, and 0.95 per-second recall cost
+                                 # 48.8 false alarms/h on validation; 0.85 gave 0 while still catching every
+                                 # drift attack (validation only)
 ENTER_FLAGGED_S = 2              # flagged seconds in a row to enter attack mode
 ENTER_RULE_S = 1                 # ... or 1 if a rule fired
 EXIT_CLEAN_S = 5                 # clean seconds in a row to leave attack mode
@@ -257,13 +260,16 @@ class Detector:
     plain Stage 1 state, so hysteresis behaves the same either way.
     """
 
-    def __init__(self, bundle: dict, road_net: RoadNet | None = None):
+    def __init__(self, bundle: dict, road_net: RoadNet | None = None, tau: float | None = None,
+                 use_rules: bool = True):
+        """tau / use_rules override the bundle only for the Step 10.3 ablation (e.g. classifier only)."""
         self.bundle = bundle
         self.road_net = road_net
+        self.use_rules = use_rules
         self.fb: dict | None = None                         # road-constrained fallback state (6.3)
         self.blend: list[float] = []                        # remaining 6.4 GPS weights after an attack
         self.blend_fresh = False
-        self.tau = float(bundle["tau"])
+        self.tau = float(bundle["tau"] if tau is None else tau)
         self.pct = bundle["percentiles"]
         self.in_attack = False
         self.attack_type: str | None = None
@@ -314,7 +320,7 @@ class Detector:
         if p_attack is None:
             p_attack, top_type = self._score(row)
 
-        rule_label, rule_reason = apply_rules(row)
+        rule_label, rule_reason = apply_rules(row) if self.use_rules else (None, None)
         if rule_label is not None:
             flag, sec_type, reason = True, rule_label, rule_reason
         elif p_attack >= self.tau:
@@ -399,14 +405,17 @@ class Detector:
         return {"mode": "gps", "est_lat": lat, "est_lon": lon, "conf_radius_m": r, "seconds_in_attack": 0}
 
 
-def run_detector(bundle: dict, trip: pd.DataFrame, road_net: RoadNet | None = None) -> pd.DataFrame:
+def run_detector(bundle: dict, trip: pd.DataFrame, road_net: RoadNet | None = None,
+                 p_attack=None, top=None, **detector_kwargs) -> pd.DataFrame:
     """Replay one trip (features + raw columns, sorted by t) through a fresh Detector.
 
     Scores all rows in one batch first so replay does not call the models per row.
+    Precomputed p_attack/top (and Detector kwargs) let the ablation swap the decision layer.
     """
     trip = trip.sort_values("t").reset_index(drop=True)
-    p_attack, top, _ = score_rows(bundle, trip)
-    det = Detector(bundle, road_net)
+    if p_attack is None:
+        p_attack, top, _ = score_rows(bundle, trip)
+    det = Detector(bundle, road_net, **detector_kwargs)
     out = [det.step(r, p, tt) for r, p, tt in zip(trip.to_dict("records"), p_attack, top)]
     res = pd.DataFrame(out)
     res.insert(0, "t", trip["t"].to_numpy())
@@ -421,6 +430,11 @@ def detect_trip(bundle: dict, raw: pd.DataFrame, road_tree=None, sea_polygon=Non
     Features (Step 4) -> detector + hysteresis (Step 5) -> position (Step 6.5). This is the one
     function the API calls, so offline replay and the live endpoint share the same code path.
     """
+    return run_detector(bundle, prepare_rows(bundle, raw, road_tree, sea_polygon), road_net)
+
+
+def prepare_rows(bundle: dict, raw: pd.DataFrame, road_tree=None, sea_polygon=None) -> pd.DataFrame:
+    """Raw 1 Hz rows of one trip -> Step 4 features + the raw columns the Detector needs."""
     raw = raw.sort_values("t").reset_index(drop=True)
     if "trip_id" not in raw.columns:
         raw = raw.assign(trip_id="trip")
@@ -428,5 +442,4 @@ def detect_trip(bundle: dict, raw: pd.DataFrame, road_tree=None, sea_polygon=Non
     kwargs = {} if imu_thr is None else {"imu_threshold": float(imu_thr)}
     feats = trip_features(raw, road_tree, sea_polygon, **kwargs).drop(columns=["label"], errors="ignore")
     extra = [c for c in RAW_COLS if c not in feats.columns]
-    rows = feats.merge(raw[["trip_id", "t"] + extra], on=["trip_id", "t"], how="left")
-    return run_detector(bundle, rows, road_net)
+    return feats.merge(raw[["trip_id", "t"] + extra], on=["trip_id", "t"], how="left")

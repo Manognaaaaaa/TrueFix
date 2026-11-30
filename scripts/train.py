@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT))
 
 from truefix import RANDOM_SEED  # noqa: E402
 from truefix.detect import (  # noqa: E402
-    CLASSES, apply_rules_frame, choose_threshold, decide, if_fill_values, if_score,
+    CLASSES, TARGET_RECALL, apply_rules_frame, choose_threshold, decide, if_fill_values, if_score,
     p_attack_and_type, percentile_table, run_detector, train_classifier, train_isolation_forest,
 )
 from truefix.features import FEATURE_COLUMNS  # noqa: E402
@@ -86,8 +86,8 @@ def main() -> None:
     y_val = val["label"].to_numpy()
     tau = choose_threshold(p_val, y_val)
     is_attack = y_val != "clean"
-    print(f"\ntau = {tau:.4f}  (classifier-only attack recall on val at tau: "
-          f"{recall_score(is_attack, p_val >= tau):.3f})")
+    print(f"\ntau = {tau:.4f}  (target per-second val recall >= {TARGET_RECALL}; classifier-only attack recall "
+          f"on val at tau: {recall_score(is_attack, p_val >= tau):.3f})")
 
     # Validation metrics, per second
     report("val: classifier argmax (no rules, no tau)", y_val, clf.classes_[proba_val.argmax(axis=1)])
@@ -101,6 +101,7 @@ def main() -> None:
         "if_fill": fill,
         "classifier": clf,
         "tau": tau,
+        "target_recall": TARGET_RECALL,
         "features": list(FEATURE_COLUMNS),
         "model_features": model_features,
         "percentiles": pct,                 # rows p50 / p95, clean training rows (Step 5.6)

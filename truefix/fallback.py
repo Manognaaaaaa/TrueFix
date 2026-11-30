@@ -190,8 +190,8 @@ def snap(net: RoadNet | None, x: float, y: float, heading_deg: float,
     The heading test picks the right direction of a two-way street (both edges share a line).
     Returns (edge index, distance along edge) or None.
     """
-    if net is None:
-        return None
+    if net is None or not (np.isfinite(x) and np.isfinite(y) and np.isfinite(heading_deg)):
+        return None          # no position yet (e.g. a live session that starts without a GPS fix)
     pt = shapely.Point(x, y)
     best = None
     for i in net.tree.query(pt, predicate="dwithin", distance=max_dist):

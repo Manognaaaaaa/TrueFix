@@ -71,7 +71,10 @@
     .keys { display: flex; gap: 18px; margin: 4px 0 2px 220px; font-size: 16px; color: var(--muted); flex-wrap: wrap; }
     .keys i { display: inline-block; width: 14px; height: 14px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
 
-    #numbers { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; padding: 8px 18px 12px; background: var(--panel); }
+    #numbers { display: grid; grid-template-columns: repeat(5, 1fr) auto; gap: 8px; padding: 8px 18px 12px; background: var(--panel); }
+    .num.qr { display: flex; align-items: center; gap: 12px; text-decoration: none; padding: 8px; }
+    #qr { background: #fff; padding: 6px; border-radius: 6px; line-height: 0; }
+    #qr img, #qr canvas { width: 96px; height: 96px; }
     .num { background: #24303b; border-radius: 10px; padding: 8px 14px; }
     .num .k { color: var(--muted); font-size: 17px; }
     .num .v { font-size: 36px; font-weight: 800; font-variant-numeric: tabular-nums; }
@@ -138,6 +141,10 @@
     <div class="num"><div class="k">Seconds in attack</div><div class="v" id="nSec">0</div></div>
     <div class="num"><div class="k">Attack type</div><div class="v" id="nType">none</div></div>
     <div class="num"><div class="k">p_attack</div><div class="v" id="nP">–</div></div>
+    <a class="num qr" id="qrLink" href="phone.html" title="Open the live phone page">
+      <div id="qr" aria-label="QR code to the live phone page"></div>
+      <div class="k">Try it on<br>your phone</div>
+    </a>
   </section>
   </div>
 
@@ -155,6 +162,7 @@
   </div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

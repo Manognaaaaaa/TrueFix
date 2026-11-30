@@ -35,6 +35,17 @@ GYRO_BIAS = 0.005            # rad/s, per-trip bias in [-b, b]
 COMPASS_SD = 8.0             # degrees
 GPS_SPEED_SD = 0.3           # m/s
 GPS_BEARING_SD = 3.0         # degrees
+# Stationary phones (added after live testing: a parked phone repeating its exact fix was
+# flagged as 'freeze' because no training data had a still phone with a held fix):
+HOLD_FIX_P = 0.5             # per stationary stretch: the phone repeats its last fix exactly
+PARKED_START_P = 0.3         # share of trips that begin parked...
+PARKED_START_S = (30, 120)   # ...for this many seconds
+# Lanes (added for the same reason: OSM edges are road centre lines, but real cars drive and park
+# up to ~12 m to the side on wide Dubai roads; without this, clean GPS 11 m off the centre line
+# looked like drift):
+LANE_OFFSET_M = (1.5, 12.0)  # distance to the right of the centre line
+LANE_HOLD_S = (30, 120)      # seconds between lane changes
+LANE_CHANGE_S = 4            # a lane change is smoothed over this many seconds
 
 
 # ---------------------------------------------------------------- routing
@@ -154,12 +165,16 @@ def phone_readings(tx: np.ndarray, ty: np.ndarray, speed: np.ndarray, heading_de
     moving = speed > 0.1
     energy = np.where(moving, 0.15 + 0.02 * speed + np.abs(rng.normal(0, 0.05, n)),
                       0.02 + np.abs(rng.normal(0, 0.01, n)))
-    lat, lon = to_wgs84(tx + rng.normal(0, GPS_POS_SD, n), ty + rng.normal(0, GPS_POS_SD, n))
+    gx, gy = tx + rng.normal(0, GPS_POS_SD, n), ty + rng.normal(0, GPS_POS_SD, n)
+    gps_speed = np.clip(speed + rng.normal(0, GPS_SPEED_SD, n), 0.0, None)
+    gps_bearing = (heading_deg + rng.normal(0, GPS_BEARING_SD, n)) % 360.0
+    gx, gy, gps_speed, gps_bearing = hold_fixes_when_still(gx, gy, gps_speed, gps_bearing, moving, rng)
+    lat, lon = to_wgs84(gx, gy)
     true_lat, true_lon = to_wgs84(tx, ty)
     return {
         "lat": lat, "lon": lon,
-        "gps_speed": np.clip(speed + rng.normal(0, GPS_SPEED_SD, n), 0.0, None),
-        "gps_bearing": (heading_deg + rng.normal(0, GPS_BEARING_SD, n)) % 360.0,
+        "gps_speed": gps_speed,
+        "gps_bearing": gps_bearing,
         "accuracy": rng.uniform(*ACCURACY, n),
         "acc_fwd": accel + rng.normal(0, ACC_SD, n),
         "acc_energy": energy,
@@ -169,12 +184,57 @@ def phone_readings(tx: np.ndarray, ty: np.ndarray, speed: np.ndarray, heading_de
     }
 
 
+def lane_offsets(n: int, rng: np.random.Generator) -> np.ndarray:
+    """Per-second distance (m) to the right of the centre line: piecewise constant lanes,
+    smoothed so each change takes about LANE_CHANGE_S seconds."""
+    out, i = np.empty(n), 0
+    while i < n:
+        hold = int(rng.integers(LANE_HOLD_S[0], LANE_HOLD_S[1] + 1))
+        out[i:i + hold] = rng.uniform(*LANE_OFFSET_M)
+        i += hold
+    kernel = np.ones(LANE_CHANGE_S) / LANE_CHANGE_S
+    padded = np.concatenate([np.full(LANE_CHANGE_S - 1, out[0]), out])
+    return np.convolve(padded, kernel, mode="valid")
+
+
+def offset_right(x: np.ndarray, y: np.ndarray, heading_deg: np.ndarray, offset_m: np.ndarray):
+    """Shift points offset_m to the right of the heading (clockwise from north)."""
+    h = np.radians(heading_deg)
+    return x + offset_m * np.cos(h), y - offset_m * np.sin(h)
+
+
+def still_runs(moving: np.ndarray) -> list[tuple[int, int]]:
+    """(start, end) index pairs of consecutive stationary seconds, end exclusive."""
+    runs, start = [], None
+    for i, m in enumerate(moving):
+        if not m and start is None:
+            start = i
+        elif m and start is not None:
+            runs.append((start, i))
+            start = None
+    if start is not None:
+        runs.append((start, len(moving)))
+    return runs
+
+
+def hold_fixes_when_still(gx, gy, gps_speed, gps_bearing, moving, rng: np.random.Generator):
+    """Many phones repeat the identical fix while stationary. For each stationary stretch, with
+    probability HOLD_FIX_P, hold the first fix (position, bearing) and report speed 0."""
+    gx, gy, gps_speed, gps_bearing = gx.copy(), gy.copy(), gps_speed.copy(), gps_bearing.copy()
+    for a, b in still_runs(moving):
+        if rng.uniform() < HOLD_FIX_P:
+            gx[a:b], gy[a:b], gps_bearing[a:b] = gx[a], gy[a], gps_bearing[a]
+            gps_speed[a:b] = 0.0
+    return gx, gy, gps_speed, gps_bearing
+
+
 # ---------------------------------------------------------------- trips
 
 def simulate_trip(G, nodes, trip_id: str, rng: np.random.Generator) -> pd.DataFrame:
-    """One clean trip of 5-15 minutes in the Step 2.5 schema."""
+    """One clean trip of 5-15 minutes in the Step 2.5 schema (30% start with the phone parked)."""
     target_s = int(rng.integers(TRIP_S[0], TRIP_S[1] + 1))
     accel = float(rng.uniform(*ACCEL))
+    park_s = int(rng.integers(PARKED_START_S[0], PARKED_START_S[1] + 1)) if rng.uniform() < PARKED_START_P else 0
     path = plan_route(G, nodes, target_s, rng)
     points, seg_limits, node_s = route_polyline(G, path)
     line = LineString(points)
@@ -185,11 +245,12 @@ def simulate_trip(G, nodes, trip_id: str, rng: np.random.Generator) -> pd.DataFr
     stop_dur = rng.integers(STOP_S[0], STOP_S[1] + 1, size=k)
 
     grid, cap = speed_cap_profile(points, seg_limits, stop_s, accel, rng)
-    s = drive(grid, cap, stop_s, stop_dur, accel, target_s)
+    s = drive(grid, cap, stop_s, stop_dur, accel, target_s - park_s)
+    s = np.concatenate([np.zeros(park_s), s])[:target_s]      # parked at the start, then drive
     pos = shapely.line_interpolate_point(line, s)
-    tx, ty = shapely.get_x(pos), shapely.get_y(pos)
     speed = np.diff(s, prepend=s[0])
     heading = headings_along(line, s)
+    tx, ty = offset_right(shapely.get_x(pos), shapely.get_y(pos), heading, lane_offsets(len(s), rng))
 
     cols = phone_readings(tx, ty, speed, heading, rng)
     df = pd.DataFrame({"trip_id": trip_id, "t": np.arange(len(s)), **cols})
