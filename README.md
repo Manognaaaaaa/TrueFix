@@ -244,12 +244,11 @@ data above and run locally.
 
 ## 5. Team members and roles
 
+TrueFix was built by one person.
+
 | Name | Role | Built |
 | --- | --- | --- |
-| [Name 1] | Data + ML | Simulation, attack injection, features, detector, evaluation |
-| [Name 2] | Fallback positioning | Road graph code, dead reckoning, road-constrained estimate |
-| [Name 3] | Repo, API, frontend | Repo setup, API, replay / heatmap / phone pages, heatmap backend, deployment |
-| [Name 4] | Real data, README, pitch | Real recordings, README, deck, demo video |
+| Manogna Raju | Everything (solo) | Data and simulation, attack injection, features, detector and evaluation, fallback positioning, heatmap backend, API, replay / heatmap / phone pages, README and pitch |
 
 ## 6. Setup (works on a clean laptop)
 
@@ -257,8 +256,8 @@ Needs **Python 3.11** and git. The trained model, the demo trips, the sea polygo
 graphs are committed, so no map download is needed and you can skip straight to the last line.
 
 ```bash
-git clone https://github.com/<you>/hah26-<teamname>.git
-cd hah26-<teamname>
+git clone https://github.com/Manognaaaaaa/TrueFix.git
+cd TrueFix
 python -m venv .venv
 # Windows:      .venv\Scripts\activate
 # macOS/Linux:  source .venv/bin/activate
