@@ -217,6 +217,109 @@ document.querySelectorAll("[data-speed]").forEach((btn) =>
   })
 );
 
+// ================================================================ heatmap tab (Step 9.2)
+const HEAT_FILL = { red: "#e5484d", amber: "#f5a524" };
+const REFRESH_MS = 10000;
+const HEAT_BOUNDS = [[25.060, 55.115], [25.210, 55.300]];   // Marina to Downtown
+let mapHeat = null;
+let heatLayer = null;
+let zoneLayer = null;
+let heatTimer = null;
+
+function showTab(which) {
+  const heat = which === "heat";
+  $("tabReplay").setAttribute("aria-selected", String(!heat));
+  $("tabHeat").setAttribute("aria-selected", String(heat));
+  $("viewReplay").hidden = heat;
+  $("viewHeat").hidden = !heat;
+  document.querySelectorAll(".replay-only").forEach((el) => (el.hidden = heat));
+  if (heat) {
+    pause();
+    const first = !mapHeat;
+    if (first) initHeatMap();
+    setTimeout(() => {           // size is only known once the tab is visible
+      mapHeat.invalidateSize();
+      if (first) mapHeat.fitBounds(HEAT_BOUNDS);
+    }, 0);
+    refreshHeat();
+    clearInterval(heatTimer);
+    heatTimer = setInterval(refreshHeat, REFRESH_MS);
+  } else {
+    clearInterval(heatTimer);
+    setTimeout(() => { mapRaw.invalidateSize(); mapFix.invalidateSize(); }, 0);
+  }
+}
+$("tabReplay").addEventListener("click", () => showTab("replay"));
+$("tabHeat").addEventListener("click", () => showTab("heat"));
+
+function initHeatMap() {
+  mapHeat = makeMap("mapHeat");
+  mapHeat.setView([25.135, 55.20], 12);
+  zoneLayer = L.layerGroup().addTo(mapHeat);
+  heatLayer = L.geoJSON(null, {
+    filter: (f) => f.properties.colour === "red" || f.properties.colour === "amber",
+    style: (f) => ({ color: HEAT_FILL[f.properties.colour], weight: 2, fillColor: HEAT_FILL[f.properties.colour], fillOpacity: 0.5 }),
+    onEachFeature: (f, layer) => {
+      const p = f.properties;
+      layer.bindPopup(
+        `<b>${p.colour === "red" ? "Degraded zone" : "Some interference"}</b><br>` +
+        `Score: ${(100 * p.score).toFixed(0)}% of active devices<br>` +
+        `Devices affected: ${p.n_affected} of ${p.n_active}<br>` +
+        `Most common attack: ${TYPE_NAME[p.top_attack_type] || "–"}`
+      );
+    },
+  }).addTo(mapHeat);
+}
+
+async function refreshHeat() {
+  try {
+    const [geo, fleet] = await Promise.all([
+      fetch(`${API}/heatmap?minutes=30`).then((r) => r.json()),
+      fetch(`${API}/demo/fleet`).then((r) => r.json()),
+    ]);
+    heatLayer.clearLayers();
+    heatLayer.addData(geo);
+    drawZones(fleet);
+    showFleet(fleet, geo);
+  } catch (err) {
+    $("fleetStatus").textContent = `Could not reach the TrueFix API: ${err.message}`;
+  }
+}
+
+function drawZones(fleet) {
+  zoneLayer.clearLayers();
+  if (!fleet.riders_total) return;   // only show the planted zones once a simulation has run
+  for (const z of fleet.zones) {
+    L.circle([z.lat, z.lon], { radius: z.radius_m, color: "#3b9eea", weight: 3, dashArray: "8 8", fill: false })
+      .bindTooltip(`${z.name}: planted test zone`, { direction: "top" })
+      .addTo(zoneLayer);
+  }
+}
+
+function showFleet(fleet, geo) {
+  const red = geo.features.filter((f) => f.properties.colour === "red").length;
+  const amber = geo.features.filter((f) => f.properties.colour === "amber").length;
+  const btn = $("runFleet");
+  btn.disabled = fleet.running;
+  btn.textContent = fleet.running ? "Simulation running…" : "Run fleet simulation";
+  let msg = `${red} red, ${amber} amber hexagons.`;
+  if (fleet.riders_total) {
+    msg = `Simulated fleet: ${fleet.riders_done}/${fleet.riders_total} riders, ${fleet.events} reports. ` + msg;
+  }
+  if (fleet.error) msg += ` Error: ${fleet.error}`;
+  $("fleetStatus").textContent = msg;
+  if (fleet.running) {   // poll faster while hexagons are filling in
+    clearTimeout(showFleet.fast);
+    showFleet.fast = setTimeout(refreshHeat, 2000);
+  }
+}
+
+$("runFleet").addEventListener("click", async () => {
+  $("runFleet").disabled = true;
+  await fetch(`${API}/demo/run_fleet`, { method: "POST" });
+  refreshHeat();
+});
+
 loadTrips().catch((err) => {
   $("banner").className = "alert";
   $("banner").textContent = `Could not reach the TrueFix API: ${err.message}`;

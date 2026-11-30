@@ -21,7 +21,7 @@ import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier, IsolationForest
 
 from truefix import RANDOM_SEED
-from truefix.fallback import dead_reckon, init_state
+from truefix.fallback import BLEND_WEIGHTS, RoadNet, blend_to_gps, init_road_state, road_step
 from truefix.features import trip_features
 from truefix.geo import to_utm, to_wgs84
 
@@ -251,10 +251,18 @@ class Detector:
     Step 2.5 columns (t, lat, lon, gps_speed, gps_bearing, accuracy, acc_fwd,
     acc_energy, gyro_z, compass). Pass precomputed `p_attack`/`top_type` to skip
     the model call (batch replay); otherwise the bundle's models score the row.
+
+    With a RoadNet the attack-mode position is the road-constrained estimate (Step 6.3);
+    without one it is plain dead reckoning ('sensor_only'). The exit check always uses the
+    plain Stage 1 state, so hysteresis behaves the same either way.
     """
 
-    def __init__(self, bundle: dict):
+    def __init__(self, bundle: dict, road_net: RoadNet | None = None):
         self.bundle = bundle
+        self.road_net = road_net
+        self.fb: dict | None = None                         # road-constrained fallback state (6.3)
+        self.blend: list[float] = []                        # remaining 6.4 GPS weights after an attack
+        self.blend_fresh = False
         self.tau = float(bundle["tau"])
         self.pct = bundle["percentiles"]
         self.in_attack = False
@@ -282,10 +290,10 @@ class Detector:
         rows = self.pending if self.trusted else self.pending[1:]
         last = base[-1]
         self.last_trusted_fix = {"t": last["t"], "lat": last["lat"], "lon": last["lon"]}
-        state = init_state(pd.DataFrame(base)[RAW_COLS])
+        fb = init_road_state(pd.DataFrame(base)[RAW_COLS], self.road_net)
         for r in rows:
-            state = dead_reckon(state, r)
-        self.dr_state = state
+            fb = road_step(fb, r, self.road_net)
+        self.fb, self.dr_state, self.blend = fb, fb["dr"], []
 
     def _motion_gap(self, row: dict) -> float:
         """Record this second's GPS and DR positions; return how far GPS motion and DR motion
@@ -329,7 +337,8 @@ class Detector:
                 self.flag_streak, self.pending = 0, []
                 self.trusted.append(row)
         else:
-            self.dr_state = dead_reckon(self.dr_state, row)
+            self.fb = road_step(self.fb, row, self.road_net)
+            self.dr_state = self.fb["dr"]
             if flag:
                 self.clean_streak, self.attack_type = 0, sec_type
             else:
@@ -339,6 +348,7 @@ class Detector:
             if self.clean_streak >= EXIT_CLEAN_S and (motion_ok or self.clean_streak >= EXIT_TIMEOUT_CLEAN_S):
                 self.in_attack, self.attack_type = False, None
                 self.flag_streak, self.dr_state = 0, None
+                self.blend, self.blend_fresh = list(BLEND_WEIGHTS), True    # 6.4 hand-back starts now
                 self.trusted.clear()
                 self.trusted.append(row)
 
@@ -353,27 +363,50 @@ class Detector:
         }
 
     def _position(self, row: dict) -> dict:
-        """Step 6.5 output. Attack mode: Stage 1 dead reckoning ('sensor_only'; road snapping is
-        Step 6.3, not built yet). Otherwise the GPS fix, holding the last one if this second has none."""
-        if self.in_attack and self.dr_state is not None:
-            lat, lon = to_wgs84(float(self.dr_state["x"]), float(self.dr_state["y"]))
-            return {"mode": "sensor_only", "est_lat": float(lat), "est_lon": float(lon),
-                    "conf_radius_m": float(self.dr_state["r"]), "seconds_in_attack": self.seconds_in_attack}
+        """Step 6.5 output: mode, est_lat, est_lon, conf_radius_m, seconds_in_attack.
+
+        Attack mode: the fallback estimate ('road_dr' when snapped to a road, else 'sensor_only').
+        The 3 seconds after an attack: blend estimate -> GPS with weights 0.33, 0.66, 1.0 (6.4).
+        Otherwise the GPS fix, holding the last one if this second has none.
+        """
+        if self.in_attack and self.fb is not None:
+            lat, lon = to_wgs84(float(self.fb["x"]), float(self.fb["y"]))
+            return {"mode": self.fb["mode"], "est_lat": float(lat), "est_lon": float(lon),
+                    "conf_radius_m": float(self.fb["r"]), "seconds_in_attack": self.seconds_in_attack}
+
         lat, lon, acc = _num(row.get("lat")), _num(row.get("lon")), _num(row.get("accuracy"))
-        if np.isfinite(lat) and np.isfinite(lon):
-            self.last_est = (lat, lon, acc if np.isfinite(acc) else GPS_DEFAULT_RADIUS_M)
+        has_fix = np.isfinite(lat) and np.isfinite(lon)
+        acc = acc if np.isfinite(acc) else GPS_DEFAULT_RADIUS_M
+        if self.blend and self.fb is not None:
+            if not self.blend_fresh:                      # the exit second already advanced fb
+                self.fb = road_step(self.fb, row, self.road_net)
+            self.blend_fresh = False
+            w = self.blend.pop(0)
+            gxy = to_utm(lat, lon) if has_fix else (np.nan, np.nan)
+            bx, by = blend_to_gps((self.fb["x"], self.fb["y"]), (float(gxy[0]), float(gxy[1])), w)
+            r = (1 - w) * float(self.fb["r"]) + w * acc
+            if not self.blend:
+                self.fb = None
+            if has_fix:
+                self.last_est = (lat, lon, acc)
+            blat, blon = to_wgs84(bx, by)
+            return {"mode": "gps", "est_lat": float(blat), "est_lon": float(blon),
+                    "conf_radius_m": float(r), "seconds_in_attack": 0}
+
+        if has_fix:
+            self.last_est = (lat, lon, acc)
         lat, lon, r = self.last_est if self.last_est else (float("nan"),) * 3
         return {"mode": "gps", "est_lat": lat, "est_lon": lon, "conf_radius_m": r, "seconds_in_attack": 0}
 
 
-def run_detector(bundle: dict, trip: pd.DataFrame) -> pd.DataFrame:
+def run_detector(bundle: dict, trip: pd.DataFrame, road_net: RoadNet | None = None) -> pd.DataFrame:
     """Replay one trip (features + raw columns, sorted by t) through a fresh Detector.
 
     Scores all rows in one batch first so replay does not call the models per row.
     """
     trip = trip.sort_values("t").reset_index(drop=True)
     p_attack, top, _ = score_rows(bundle, trip)
-    det = Detector(bundle)
+    det = Detector(bundle, road_net)
     out = [det.step(r, p, tt) for r, p, tt in zip(trip.to_dict("records"), p_attack, top)]
     res = pd.DataFrame(out)
     res.insert(0, "t", trip["t"].to_numpy())
@@ -381,7 +414,8 @@ def run_detector(bundle: dict, trip: pd.DataFrame) -> pd.DataFrame:
     return res
 
 
-def detect_trip(bundle: dict, raw: pd.DataFrame, road_tree=None, sea_polygon=None) -> pd.DataFrame:
+def detect_trip(bundle: dict, raw: pd.DataFrame, road_tree=None, sea_polygon=None,
+                road_net: RoadNet | None = None) -> pd.DataFrame:
     """Raw 1 Hz rows of one trip (Step 2.5 schema, truth columns optional) -> per-second output.
 
     Features (Step 4) -> detector + hysteresis (Step 5) -> position (Step 6.5). This is the one
@@ -395,4 +429,4 @@ def detect_trip(bundle: dict, raw: pd.DataFrame, road_tree=None, sea_polygon=Non
     feats = trip_features(raw, road_tree, sea_polygon, **kwargs).drop(columns=["label"], errors="ignore")
     extra = [c for c in RAW_COLS if c not in feats.columns]
     rows = feats.merge(raw[["trip_id", "t"] + extra], on=["trip_id", "t"], how="left")
-    return run_detector(bundle, rows)
+    return run_detector(bundle, rows, road_net)
