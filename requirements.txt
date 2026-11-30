@@ -1,0 +1,14 @@
+numpy
+pandas
+pyarrow
+scikit-learn
+scipy
+joblib
+osmnx
+geopandas
+shapely
+pyproj
+h3
+fastapi
+uvicorn[standard]
+matplotlib
